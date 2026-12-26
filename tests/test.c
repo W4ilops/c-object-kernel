@@ -1,5 +1,6 @@
 #include "object.h"
 
+#undef NDEBUG /* the checks below call the code under test */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

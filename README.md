@@ -9,66 +9,75 @@ Dynamic dispatch is implemented with function pointers stored in a vtable.
 Inheritance is simulated with struct embedding, where derived structs place the base object as the first member.
 
 ## Architecture
-The runtime centers on a base `Object` type and an `ObjectVTable`.
-All polymorphic behavior is dispatched through vtable entries.
+The runtime centers on a base `Object` type and an `ObjectVTable`
+(declared in `src/object.h`). Polymorphic operations (`destroy`, `print`,
+`clone`) are dispatched through vtable entries.
 
 ```c
-typedef struct ObjectVTable ObjectVTable;
+typedef struct {
+    void (*destroy)(Object *);
+    void (*print)(Object *);
+    Object *(*clone)(Object *);
+} ObjectVTable;
 
-typedef struct Object {
-    const ObjectVTable *vtable;
-    uint32_t caps;
-    uint32_t ref_count; /* optional */
-} Object;
-
-struct ObjectVTable {
-    void   (*destroy)(Object *self);
-    Object *(*clone)(const Object *self);
-    int    (*read)(const Object *self, void *out, size_t n);
-    int    (*write)(Object *self, const void *in, size_t n);
+struct Object {
+    ObjectVTable *vtable;
+    uint32_t capabilities;
+    uint64_t type_id;      /* e.g. TYPE_ID_MEMORY_OBJECT */
+    uint32_t ref_count;
 };
 
-typedef struct MemoryObject {
+struct MemoryObject {
     Object base;   /* embedded base for inheritance simulation */
-    uint8_t *buf;
-    size_t len;
-} MemoryObject;
+    int *data;
+    size_t size;
+};
 ```
 
-Strict rule: all operations on `Object*` and derived objects must go through the vtable. Direct type-specific calls bypassing the vtable are not part of the core runtime contract.
+`object_print`, `object_clone` and the final `object_release` dispatch through the
+vtable. Element access (`memory_object_read`, `memory_object_write`,
+`memory_object_exec`) is type-specific and called directly, with the same
+capability checks.
 
 ## Capability System
 The runtime defines capability bits:
 
 ```c
-#define CAP_READ  (1u << 0)
-#define CAP_WRITE (1u << 1)
-#define CAP_CLONE (1u << 2)
-#define CAP_EXEC  (1u << 3)
+enum {
+    CAP_READ  = 1u << 0,
+    CAP_WRITE = 1u << 1,
+    CAP_CLONE = 1u << 2,
+    CAP_EXEC  = 1u << 3
+};
 ```
 
-Every operation validates required capabilities before execution.
+Every operation validates required capabilities before execution
+(read/print need `CAP_READ`, write needs `CAP_WRITE`, clone needs `CAP_CLONE`,
+exec needs `CAP_EXEC`). Releasing the last reference currently also requires
+`CAP_WRITE`.
 On capability failure, the runtime returns an error code or `NULL`; it does not proceed with undefined behavior.
 
 ## Memory Object
-`MemoryObject` represents a heap-backed byte buffer object.
+`MemoryObject` represents a heap-backed array of `int` (`size` elements).
 `clone` performs a deep copy of metadata and buffer content.
 `destroy` frees owned memory exactly once and clears internal state to prevent reuse.
-`ref_count` can be enabled for shared ownership, with destruction triggered at zero.
+`ref_count` tracks shared ownership (`object_retain` / `object_release`); the
+vtable `destroy` runs when it reaches zero.
 
 ## Runtime Layer
-The runtime can expose an object registry for lookup, diagnostics, and controlled teardown.
-`strict_mode` acts as sandbox mode and enforces capability checks for all dispatch paths.
-Lifecycle tracking records allocation, clone, retain/release (if enabled), and destroy transitions.
+`Runtime` keeps a registry of objects for lookup, diagnostics and controlled teardown
+(`runtime_register_object`, `runtime_print_object`, `runtime_clone_object`,
+`runtime_destroy_object`, `runtime_destroy`). Registering an object retains it.
+With `strict_mode` set, the runtime additionally rejects objects that have a NULL
+vtable or a zero reference count.
+Building with `-DDEBUG_KERNEL=1` logs create, clone, destroy and capability-check
+failures to stderr.
 
-## Build
+## Build and test
+`make` (the default target is `test`) builds `tests/object_kernel_test` and runs it:
+
 ```sh
 make
-```
-
-## Test
-```sh
-make test
 ```
 
 ```text
@@ -76,28 +85,35 @@ test result: ok. 100% passed; 0 failed
 ```
 
 ## Example Usage
+Compiles against `src/` (`cc -std=c11 -Isrc example.c src/*.c`):
+
 ```c
-#include <stdint.h>
-#include <stdlib.h>
+#include <stdio.h>
+
+#include "object.h"
 
 int main(void) {
-    MemoryObject *m = memory_object_new(256, CAP_READ | CAP_WRITE | CAP_CLONE);
-    if (!m) return 1;
+    MemoryObject *m = memory_object_create(4, CAP_READ | CAP_WRITE | CAP_CLONE);
+    if (m == NULL) return 1;
 
-    const char msg[] = "kernel";
-    if (m->base.vtable->write((Object *)m, msg, sizeof(msg)) < 0) {
-        m->base.vtable->destroy((Object *)m);
+    if (memory_object_write(m, 0, 42) != 0) {        /* needs CAP_WRITE */
+        object_release((Object *)m);
         return 1;
     }
 
-    Object *copy = m->base.vtable->clone((const Object *)m);
-    if (!copy) {
-        m->base.vtable->destroy((Object *)m);
+    Object *copy = object_clone((Object *)m);        /* vtable clone, needs CAP_CLONE */
+    if (copy == NULL) {
+        object_release((Object *)m);
         return 1;
     }
 
-    copy->vtable->destroy(copy);
-    m->base.vtable->destroy((Object *)m);
+    int value = 0;
+    memory_object_read((MemoryObject *)copy, 0, &value);  /* deep copy: value == 42 */
+    printf("copy[0] = %d\n", value);
+    object_print(copy);                              /* vtable print, needs CAP_READ */
+
+    object_release(copy);                            /* last reference -> vtable destroy */
+    object_release((Object *)m);
     return 0;
 }
 ```
@@ -107,7 +123,7 @@ int main(void) {
 - no C++
 - no external dependencies
 - no undefined behavior in core runtime
-- all operations go through vtables
+- polymorphic operations go through vtables
 
 ## Limitations
 - no full GC

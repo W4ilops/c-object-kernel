@@ -1,0 +1,6 @@
+# Build output (make test)
+/tests/object_kernel_test
+
+# Objects and sanitizer/debug leftovers
+*.o
+*.dSYM/

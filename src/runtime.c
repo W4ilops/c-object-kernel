@@ -114,13 +114,14 @@ int runtime_unregister_object(Runtime *runtime, Object *obj) {
         return -1;
     }
 
-    release_status = object_release(obj);
-    if (release_status != 0) {
-        return -1;
-    }
-
     for (index = 0; index < runtime->count; index++) {
         if (runtime->objects[index] == obj) {
+            /* Release only after the slot is found: the release may free
+             * obj, and reading a pointer to freed memory is undefined. */
+            release_status = object_release(obj);
+            if (release_status != 0) {
+                return -1;
+            }
             runtime->objects[index] = runtime->objects[runtime->count - 1];
             runtime->count--;
             if (runtime->count == 0) {
